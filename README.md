@@ -36,7 +36,7 @@ EvaOmni is an evidence-grounded benchmark for evaluating audio-visual reasoning 
 - **Shortcut screening:** construction includes text-only, audio-only, and visual-only checks.
 - **Fine-grained taxonomy:** 1,027 questions from 392 videos cover 15 capabilities across 3 reasoning levels.
 - **Grounded metrics:** Coverage Grounded Score (C.G.) measures evidence coverage, while Bottleneck Grounded Score (B.G.) measures the weaker of the two modality-localization scores.
-- **Transparent evaluation:** this release includes a runnable metric evaluator, Gemini and MiMo adapters, a prediction schema, and a worked example.
+- **Transparent evaluation:** this release includes a runnable metric evaluator, Gemini, MiMo, Qwen3-Omni and Nemotron adapters, a prediction schema, and a worked example.
 
 <p align="center">
   <img src="assets/example.png" width="100%" alt="EvaOmni annotation pipeline and an example with timestamped audio and visual evidence">
@@ -169,14 +169,19 @@ data/
 
 ### 2. Choose an adapter and run the evaluation
 
-Each provider has its own adapter under [`scripts/`](scripts/). All of them read the same three variables from the environment; nothing is hardcoded and `API_KEY` is never written to the output files. Copy [`.env.example`](.env.example) to `.env` (gitignored) and fill it in, or export the variables in your shell.
+Each provider has its own adapter under [`scripts/`](scripts/). The API adapters read the same three variables from the environment; nothing is hardcoded and `API_KEY` is never written to the output files. Copy [`.env.example`](.env.example) to `.env` (gitignored) and fill it in, or export the variables in your shell. The local Qwen3-Omni adapter takes a model path instead and needs no credentials.
 
 | Adapter | Protocol | Supported models |
 |---|---|---|
 | [`scripts/eval_gemini.py`](scripts/eval_gemini.py) | Gemini `generateContent` REST | Gemini family, e.g. `gemini-3.8-flash` |
 | [`scripts/eval_mimo.py`](scripts/eval_mimo.py) | OpenAI-compatible chat completions | MiMo family, e.g. `mimo-v2.6-pro`, `mimo-v2.6-flash` |
+| [`scripts/eval_qwen3_omni_api.py`](scripts/eval_qwen3_omni_api.py) | DashScope OpenAI-compatible endpoint | `qwen3.8-omni-flash`, `qwen3.5-omni-flash`, `qwen3.5-omni-plus` (media pre-uploaded with [`scripts/upload_qwen_series.py`](scripts/upload_qwen_series.py)) |
+| [`scripts/eval_seed.py`](scripts/eval_seed.py) | Ark `responses.create` API | `doubao-seed-2-1-lite-260915`, `doubao-seed-2-0-lite-260428` (media pre-uploaded with [`scripts/upload_seed_series.py`](scripts/upload_seed_series.py)) |
+| [`scripts/eval_qwen3omni.py`](scripts/eval_qwen3omni.py) | Local vLLM, offline inference | `Qwen3-Omni-30B-A3B-Instruct`, `Qwen3-Omni-30B-A3B-Thinking` |
+| [`scripts/eval_qwen25omni.py`](scripts/eval_qwen25omni.py) | Local transformers, one worker per GPU | `Qwen2.5-Omni-7B` |
+| [`scripts/eval_nemotron3omni.py`](scripts/eval_nemotron3omni.py) | Local vLLM, offline inference | `Nemotron-3-Nano-Omni-30B-A3B-Reasoning` |
 
-Common variables:
+Common variables for the API adapters:
 
 | Variable | Meaning |
 |---|---|
@@ -237,22 +242,130 @@ python scripts/eval_mimo.py \
 
 Swap `MODEL_NAME` for `mimo-v2.6-pro` to evaluate the Pro variant. Use a separate `--results-dir` per model so checkpoints do not mix, or pass `--tag mimo_pro` to keep both runs in one directory. `--fps` controls the sampling rate sent to the provider (default `1.0`, matching the benchmark protocol).
 
+#### Qwen3-Omni API family (DashScope)
+
+Alibaba Cloud's DashScope (Bailian) serves `qwen3.8-omni-flash`, `qwen3.5-omni-flash`, and `qwen3.5-omni-plus` over an OpenAI-compatible endpoint, but it takes video only as a remote URL. So the evaluation runs in two steps: upload the videos once with [`scripts/upload_qwen_series.py`](scripts/upload_qwen_series.py), then point the adapter at the manifest it writes.
+
+The upload script uses DashScope's temporary object storage: each file gets a short-lived policy, is POSTed to the documented endpoint, and receives an `oss://` URL. Three constraints matter. The URL lives **48 hours**, so a stale manifest means uploading again. The upload is **bound to the model** it named, so `--model` must match the model you evaluate. And the adapter must send `X-DashScope-OssResourceResolve: enable` with each request, which it does automatically for `oss://` URLs.
+
+```bash
+export DASHSCOPE_API_KEY="<your-api-key>"
+
+# 1. Upload the videos; the manifest is written per file, so an interrupted
+#    run loses nothing and --resume skips what already went up.
+python scripts/upload_qwen_series.py \
+  --model qwen3.5-omni-plus \
+  --src data/resized_video \
+  --out-dir outputs/uploads \
+  --tag videos
+
+# 2. Evaluate against that manifest.
+python scripts/eval_qwen3_omni_api.py \
+  --model qwen3.5-omni-plus \
+  --annotation data/test_file.json \
+  --urls outputs/uploads/videos_urls.txt \
+  --results-dir outputs/qwen3omni_api \
+  --workers 4 \
+  --retries 3
+```
+
+Swap `--model` for `qwen3.5-omni-flash` or `qwen3.8-omni-flash` — and re-upload with the same `--model`, because objects are bound to it. `--tag` defaults to the model id, so the three models keep separate result files in one results directory. `qwen3.8-omni-flash` reasons before answering; `--reasoning-effort low` asks it to keep that short. The endpoint can be overridden with `--base-url` or `DASHSCOPE_BASE_URL` for a private gateway. `--fps` controls the sampling rate sent to the provider (`<=0` uses the server default).
+
+#### Qwen3-Omni family (local vLLM)
+
+[`scripts/eval_qwen3omni.py`](scripts/eval_qwen3omni.py) runs the checkpoint on GPUs you own instead of calling an API, so it needs no `BASE_URL`, `API_KEY`, or upload step: point `--model-path` at a local directory of the release. Both variants reuse the same prompt, result fields, and resumable checkpoint format as the API adapters, so their numbers are directly comparable.
+
+| Checkpoint | Flag |
+|---|---|
+| Qwen3-Omni-30B-A3B-Instruct | `--variant instruct` (default) |
+| Qwen3-Omni-30B-A3B-Thinking | `--variant thinking` |
+
+vLLM is not in `requirements.txt` because it is platform specific; install it in the environment that owns the GPUs:
+
+```bash
+pip install vllm transformers qwen-omni-utils torch
+```
+
+Instruct:
+
+```bash
+python scripts/eval_qwen3omni.py \
+  --model-path /models/Qwen3-Omni-30B-A3B-Instruct \
+  --annotation data/test_file.json \
+  --video-root data/resized_video \
+  --results-dir outputs/qwen3omni \
+  --variant instruct
+```
+
+Thinking — same command with the other checkpoint and `--variant thinking`:
+
+```bash
+python scripts/eval_qwen3omni.py \
+  --model-path /models/Qwen3-Omni-30B-A3B-Thinking \
+  --annotation data/test_file.json \
+  --video-root data/resized_video \
+  --results-dir outputs/qwen3omni \
+  --variant thinking
+```
+
+`--variant thinking` turns reasoning on through the chat template and removes the reasoning trace before the JSON reply is parsed, so a Thinking run produces the same answer-and-evidence records as an Instruct run. Result files are named after the model directory unless `--tag` is passed (`qwen3omni_eval_<tag>.jsonl`), which keeps the two checkpoints from resuming off each other's progress inside a shared results directory.
+
+Videos are decoded at `--fps 1.0` (the benchmark protocol) with the audio track kept; add `--no-audio` for a vision-only run. `--chunk-size` (default `8`) is how many questions are preprocessed and generated per batch, and `--workers` how many processes decode frames and audio. A minute of video at 1 FPS is 60 frames, so lower `--chunk-size` first if the run exhausts memory; `--max-num-seqs` and `--gpu-mem-util` size the engine itself. Every visible GPU is used as a tensor-parallel rank, so set `CUDA_VISIBLE_DEVICES` to limit it.
+
+#### Qwen2.5-Omni-7B (local transformers)
+
+[`scripts/eval_qwen25omni.py`](scripts/eval_qwen25omni.py) loads the checkpoint with `transformers` instead of vLLM and generates one question at a time, so throughput comes from using more GPUs rather than from batching. It sends the checkpoint's own system prompt, then the same benchmark prompt and output format as every other adapter.
+
+```bash
+python scripts/eval_qwen25omni.py \
+  --model-path /models/Qwen2.5-Omni-7B \
+  --annotation data/test_file.json \
+  --video-root data/resized_video \
+  --results-dir outputs/qwen25omni
+```
+
+`--num-gpus N` splits the questions across N shards, runs one worker per shard with its own GPU, and merges the shards into a single result file when they finish. Each shard keeps its own checkpoint, so an interrupted run resumes where it stopped. Without the flag, a single GPU writes the result files directly.
+
+Generation is bounded by `--max-new-tokens` (default `2048`) and uses the `flash_attention_2` kernel; pass `--attn-implementation sdpa` where flash-attn is not installed. `--fps` defaults to `1.0` and the audio track is kept unless `--no-audio` is given.
+
+#### Nemotron-3-Nano-Omni (local vLLM)
+
+[`scripts/eval_nemotron3omni.py`](scripts/eval_nemotron3omni.py) runs `nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16` the same way, with one difference that matters: this is a reasoning checkpoint, so it writes out its reasoning before the JSON answer, and reasoning is on by default. Pass `--no-thinking` to answer directly. The prompt, result fields and checkpoint format are identical to the other adapters.
+
+```bash
+python scripts/eval_nemotron3omni.py \
+  --model-path /models/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16 \
+  --annotation data/test_file.json \
+  --video-root data/resized_video \
+  --results-dir outputs/nemotron3omni
+```
+
+Frames are decoded by the model's own processors rather than by the script, configured with `--fps` (default `2.0`) and `--num-frames` (default `256`); add `--no-audio` to drop the audio track. `--reasoning-budget` caps the reasoning length and defaults to half of `--max-tokens`.
+
+Because the reasoning is where this model spends its tokens, a reply can stop at `--max-tokens` before reaching the JSON. Those records are written with status `truncated`, are never scored, and are retried by the next run, so the summary reports their count separately. Raise `--max-tokens` and rerun the same command to retry them; if the run died from memory pressure instead, lower `--chunk-size` or `--num-frames`.
+
 #### Smoke test
 
-Both adapters accept `--limit N` to evaluate only the first N questions. Point the results at a scratch directory so the partial run is not mistaken for a completed checkpoint:
+All adapters accept `--limit N` to evaluate only the first N questions. Point the results at a scratch directory so the partial run is not mistaken for a completed checkpoint:
 
 ```bash
 MODEL_NAME="mimo-v2.6-flash" python scripts/eval_mimo.py --limit 5 --results-dir outputs/smoke
 MODEL_NAME="gemini-3.8-flash" python scripts/eval_gemini.py --limit 5 --results-dir outputs/smoke
+python scripts/eval_qwen3omni.py --model-path /models/Qwen3-Omni-30B-A3B-Thinking \
+  --variant thinking --limit 5 --results-dir outputs/smoke
+python scripts/eval_qwen25omni.py --model-path /models/Qwen2.5-Omni-7B \
+  --limit 5 --results-dir outputs/smoke
+python scripts/eval_nemotron3omni.py --model-path /models/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16 \
+  --limit 5 --results-dir outputs/smoke
 ```
 
 `--qa-ids 1,2,3` and `--levels 1,2` select specific questions or reasoning levels instead.
 
 #### Resuming and outputs
 
-Both scripts display a live progress view and save each completed result. Rerun the same command to resume: successful questions are skipped and failed questions are retried. Each question is counted once in the summary even if it was attempted several times. Raw responses and human-readable logs are saved in the results directory.
+All scripts display a live progress view and save each completed result. Rerun the same command to resume: successful questions are skipped and failed questions are retried. Each question is counted once in the summary even if it was attempted several times. Raw responses and human-readable logs are saved in the results directory.
 
-> **TODO:** Adapters for the remaining model families evaluated in the paper (Qwen-Omni, Nemotron-Omni, Doubao-Seed, and the local vLLM pipelines) will be released incrementally.
+> **TODO:** Adapters for the remaining model families evaluated in the paper (Doubao-Seed and the remaining proprietary endpoints) will be released incrementally.
 
 For provider-specific adapters or an API-free orchestration check, see [`scripts/eval_example.py`](scripts/eval_example.py). The example supports `--mock --limit 8` and writes grounded metric snapshots without making network requests.
 

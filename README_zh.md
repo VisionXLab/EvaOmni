@@ -36,7 +36,7 @@ EvaOmni 是一个用于评估全模态大模型音视频推理能力的**证据�
 - **捷径筛查：** 数据构建阶段包含纯文本、纯音频、纯视觉的对照检查。
 - **细粒度分类体系：** 来自 392 个视频的 1,027 道问题，覆盖 3 个推理等级下的 15 项能力。
 - **锚定指标：** 覆盖率锚定得分（Coverage Grounded Score, C.G.）衡量证据覆盖程度；瓶颈锚定得分（Bottleneck Grounded Score, B.G.）取两个模态定位得分中较低者。
-- **评测过程透明：** 本次发布包含可运行的指标评测器、Gemini 与 MiMo 适配脚本、预测结果格式规范以及完整示例。
+- **评测过程透明：** 本次发布包含可运行的指标评测器、Gemini、MiMo、Qwen3-Omni 与 Nemotron 适配脚本、预测结果格式规范以及完整示例。
 
 <p align="center">
   <img src="assets/example.png" width="100%" alt="EvaOmni 标注流程，以及一个带时间戳音视频证据的示例">
@@ -169,14 +169,18 @@ data/
 
 ### 2. 选择适配脚本并运行评测
 
-每个模型家族在 [`scripts/`](scripts/) 下都有独立适配脚本。所有脚本都从环境变量读取同样的三个配置项，代码中不硬编码任何凭据，`API_KEY` 也不会写入输出文件。可以把 [`.env.example`](.env.example) 复制为 `.env`（该文件已被 git 忽略）后填写，或者在当前 shell 中直接 export。
+每个模型家族在 [`scripts/`](scripts/) 下都有独立适配脚本。API 适配脚本都从环境变量读取同样的三个配置项，代码中不硬编码任何凭据，`API_KEY` 也不会写入输出文件。可以把 [`.env.example`](.env.example) 复制为 `.env`（该文件已被 git 忽略）后填写，或者在当前 shell 中直接 export。本地运行的 Qwen3-Omni 适配脚本则通过模型路径指定权重，不需要任何凭据。
 
 | 适配脚本 | 协议 | 支持的模型 |
 |---|---|---|
 | [`scripts/eval_gemini.py`](scripts/eval_gemini.py) | Gemini `generateContent` REST | Gemini 系列，如 `gemini-3.8-flash` |
 | [`scripts/eval_mimo.py`](scripts/eval_mimo.py) | OpenAI 兼容的 chat completions | MiMo 系列，如 `mimo-v2.6-pro`、`mimo-v2.6-flash` |
+| [`scripts/eval_qwen3_omni_api.py`](scripts/eval_qwen3_omni_api.py) | DashScope OpenAI 兼容接口 | `qwen3.8-omni-flash`、`qwen3.5-omni-flash`、`qwen3.5-omni-plus`（需先用 [`scripts/upload_qwen_series.py`](scripts/upload_qwen_series.py) 上传视频） |
+| [`scripts/eval_qwen3omni.py`](scripts/eval_qwen3omni.py) | 本地 vLLM 离线推理 | `Qwen3-Omni-30B-A3B-Instruct`、`Qwen3-Omni-30B-A3B-Thinking` |
+| [`scripts/eval_qwen25omni.py`](scripts/eval_qwen25omni.py) | 本地 transformers，每卡一个进程 | `Qwen2.5-Omni-7B` |
+| [`scripts/eval_nemotron3omni.py`](scripts/eval_nemotron3omni.py) | 本地 vLLM 离线推理 | `Nemotron-3-Nano-Omni-30B-A3B-Reasoning` |
 
-通用环境变量：
+API 适配脚本的通用环境变量：
 
 | 变量 | 含义 |
 |---|---|
@@ -237,22 +241,129 @@ python scripts/eval_mimo.py \
 
 把 `MODEL_NAME` 换成 `mimo-v2.6-pro` 即可评测 Pro 版本。不同模型请使用不同的 `--results-dir`，避免断点文件互相混淆；也可以在同目录下用 `--tag mimo_pro` 区分。`--fps` 控制发送给服务商的抽帧率，默认 `1.0`，与基准评测协议一致。
 
+#### Qwen3-Omni API 系列（DashScope）
+
+阿里云百炼将 `qwen3.8-omni-flash`、`qwen3.5-omni-flash` 和 `qwen3.5-omni-plus` 通过兼容 OpenAI 的接口提供服务，但视频只能以远程 URL 的形式传入。因此评测分两步：先用 [`scripts/upload_qwen_series.py`](scripts/upload_qwen_series.py) 把视频上传一次，再让评测脚本读取它生成的 URL 映射。
+
+上传脚本使用百炼的临时对象存储：每个文件单独取一次上传凭证，POST 到文档描述的接口后得到 `oss://` URL。有三点需要注意：URL **48 小时**后失效，到期要重新上传；上传时绑定了模型，`--model` 必须与评测一致；评测脚本对 `oss://` URL 会自动带上 `X-DashScope-OssResourceResolve: enable` 请求头。
+
+```bash
+export DASHSCOPE_API_KEY="<your-api-key>"
+
+# 1. 上传视频；每传完一个就落盘，中断后重跑加 --resume 可续传。
+python scripts/upload_qwen_series.py \
+  --model qwen3.5-omni-plus \
+  --src data/resized_video \
+  --out-dir outputs/uploads \
+  --tag videos
+
+# 2. 对 URL 映射运行评测。
+python scripts/eval_qwen3_omni_api.py \
+  --model qwen3.5-omni-plus \
+  --annotation data/test_file.json \
+  --urls outputs/uploads/videos_urls.txt \
+  --results-dir outputs/qwen3omni_api \
+  --workers 4 \
+  --retries 3
+```
+
+把 `--model` 换成 `qwen3.5-omni-flash` 或 `qwen3.8-omni-flash` 时，别忘了用同一个 `--model` 重新上传，因为对象与模型绑定。`--tag` 默认取模型 id，三个模型在同一结果目录下各写各的文件。`qwen3.8-omni-flash` 会先推理再回答，`--reasoning-effort low` 可限制推理长度。私有网关可用 `--base-url` 或 `DASHSCOPE_BASE_URL` 覆盖默认接口地址。`--fps` 控制发给服务端的抽帧率（`<=0` 时使用服务端默认策略）。
+
+#### Qwen3-Omni 系列（本地 vLLM）
+
+[`scripts/eval_qwen3omni.py`](scripts/eval_qwen3omni.py) 直接在你自己的 GPU 上加载权重，不调用任何接口，因此不需要 `BASE_URL`、`API_KEY`，也没有上传步骤：用 `--model-path` 指向本地模型目录即可。两个版本与 API 适配脚本共用同一套 prompt、结果字段和断点续跑格式，结果可以直接对比。
+
+| 模型 | 参数 |
+|---|---|
+| Qwen3-Omni-30B-A3B-Instruct | `--variant instruct`（默认） |
+| Qwen3-Omni-30B-A3B-Thinking | `--variant thinking` |
+
+vLLM 与平台绑定，因此没有写进 `requirements.txt`；请在拥有 GPU 的环境里单独安装：
+
+```bash
+pip install vllm transformers qwen-omni-utils torch
+```
+
+Instruct：
+
+```bash
+python scripts/eval_qwen3omni.py \
+  --model-path /models/Qwen3-Omni-30B-A3B-Instruct \
+  --annotation data/test_file.json \
+  --video-root data/resized_video \
+  --results-dir outputs/qwen3omni \
+  --variant instruct
+```
+
+Thinking —— 换成思考版权重并加上 `--variant thinking`：
+
+```bash
+python scripts/eval_qwen3omni.py \
+  --model-path /models/Qwen3-Omni-30B-A3B-Thinking \
+  --annotation data/test_file.json \
+  --video-root data/resized_video \
+  --results-dir outputs/qwen3omni \
+  --variant thinking
+```
+
+`--variant thinking` 通过 chat template 打开推理，并在解析 JSON 之前去掉推理内容，因此 Thinking 与 Instruct 产出的记录结构完全一致。结果文件名默认取模型目录名（也可用 `--tag` 指定，形如 `qwen3omni_eval_<tag>.jsonl`），两个版本放在同一个结果目录下也不会互相把对方的断点当成已完成。
+
+视频按 `--fps 1.0`（基准协议）抽帧并保留音轨，加 `--no-audio` 可只跑视觉。`--chunk-size`（默认 `8`）是每批预处理并推理的题目数，`--workers` 是抽帧/取音轨的进程数。1 FPS 下一分钟视频就有 60 帧，显存不足时优先调小 `--chunk-size`，`--max-num-seqs` 与 `--gpu-mem-util` 用于调整引擎本身的规模。脚本会把所有可见 GPU 用作张量并行，如需限制请设置 `CUDA_VISIBLE_DEVICES`。
+
+#### Qwen2.5-Omni-7B（本地 transformers）
+
+[`scripts/eval_qwen25omni.py`](scripts/eval_qwen25omni.py) 用 `transformers` 而不是 vLLM 加载权重，并且逐条生成，因此吞吐靠多卡而不是批处理。它会先发该模型自带 system prompt，再发与其他脚本相同的基准 prompt 与输出格式。
+
+```bash
+python scripts/eval_qwen25omni.py \
+  --model-path /models/Qwen2.5-Omni-7B \
+  --annotation data/test_file.json \
+  --video-root data/resized_video \
+  --results-dir outputs/qwen25omni
+```
+
+`--num-gpus N` 会把题目轮转切分成 N 份，每份在同一条 GPU 上用独立进程跑，全部结束后合并成一个结果文件；每个分片保留自己的断点，中断后重跑同一条命令即可续跑。不加该参数时单卡直接写最终结果文件。
+
+生成长度由 `--max-new-tokens` 控制（默认 `2048`），默认使用 `flash_attention_2` 注意力实现；环境里没有 flash-attn 时用 `--attn-implementation sdpa`。`--fps` 默认 `1.0`，默认保留音轨，加 `--no-audio` 可去掉。
+
+#### Nemotron-3-Nano-Omni（本地 vLLM）
+
+[`scripts/eval_nemotron3omni.py`](scripts/eval_nemotron3omni.py) 以同样的方式运行 `nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16`，但有一点关键差别：它是推理（reasoning）模型，会先输出思考内容再给出 JSON 答案，且默认开启思考；加 `--no-thinking` 可直接作答。prompt、结果字段与断点格式与其他脚本完全一致。
+
+```bash
+python scripts/eval_nemotron3omni.py \
+  --model-path /models/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16 \
+  --annotation data/test_file.json \
+  --video-root data/resized_video \
+  --results-dir outputs/nemotron3omni
+```
+
+抽帧由模型自带的多模态处理器完成，而不是脚本自己做，用 `--fps`（默认 `2.0`）与 `--num-frames`（默认 `256`）控制；加 `--no-audio` 可去掉音轨。`--reasoning-budget` 限制思考段长度，默认取 `--max-tokens` 的一半。
+
+这道模型把大量 token 花在思考上，因此有可能在输出 JSON 之前就用尽 `--max-tokens`。这类记录会写成 `truncated` 状态：不参与打分，下次运行自动重试，汇总中单独统计数量。调大 `--max-tokens` 后重跑同一条命令即可重试这些题；若是显存/内存不足导致中断，则优先调小 `--chunk-size` 或 `--num-frames`。
+
 #### 冒烟测试
 
-两个脚本都支持 `--limit N`，只评测前 N 道题。请把结果指向单独的目录，避免这次不完整的运行被误当作完整断点：
+所有脚本都支持 `--limit N`，只评测前 N 道题。请把结果指向单独的目录，避免这次不完整的运行被误当作完整断点：
 
 ```bash
 MODEL_NAME="mimo-v2.6-flash" python scripts/eval_mimo.py --limit 5 --results-dir outputs/smoke
 MODEL_NAME="gemini-3.8-flash" python scripts/eval_gemini.py --limit 5 --results-dir outputs/smoke
+python scripts/eval_qwen3omni.py --model-path /models/Qwen3-Omni-30B-A3B-Thinking \
+  --variant thinking --limit 5 --results-dir outputs/smoke
+python scripts/eval_qwen25omni.py --model-path /models/Qwen2.5-Omni-7B \
+  --limit 5 --results-dir outputs/smoke
+python scripts/eval_nemotron3omni.py --model-path /models/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16 \
+  --limit 5 --results-dir outputs/smoke
 ```
 
 也可以用 `--qa-ids 1,2,3` 指定具体题目，或用 `--levels 1,2` 指定推理等级。
 
 #### 断点续跑与输出
 
-两个脚本都会实时显示进度，并逐条保存已完成的结果。重跑同一条命令即可续跑：成功的题目会被跳过，失败的题目会重试。即使某道题被尝试多次，汇总统计中也只按一道题计入。原始响应与可读日志都保存在结果目录中。
+所有脚本都会实时显示进度，并逐条保存已完成的结果。重跑同一条命令即可续跑：成功的题目会被跳过，失败的题目会重试。即使某道题被尝试多次，汇总统计中也只按一道题计入。原始响应与可读日志都保存在结果目录中。
 
-> **TODO：** 论文中评测的其余模型家族（Qwen-Omni、Nemotron-Omni、Doubao-Seed，以及本地 vLLM 推理流程）的适配脚本将逐步开源。
+> **TODO：** 论文中评测的其余模型家族（Doubao-Seed 以及其余闭源接口）的适配脚本将逐步开源。
 
 如需自行适配其他服务商，或想在不发网络请求的情况下检查整条流程，请参考 [`scripts/eval_example.py`](scripts/eval_example.py)。该示例支持 `--mock --limit 8`，可在不访问网络的情况下生成锚定指标快照。
 
